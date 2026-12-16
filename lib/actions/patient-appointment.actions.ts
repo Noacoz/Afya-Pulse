@@ -11,11 +11,14 @@ import {
   tablesDB,
 } from "@/lib/appwrite.config";
 import { requirePatient } from "@/lib/auth";
+import { assertClinicAppointmentPolicy, assertPatientChangePolicy } from "@/lib/clinic-scheduling-rules";
+import { assertDoctorAvailability } from "@/lib/doctor-availability";
 import { findActiveDoctor } from "@/lib/doctor-directory";
 import {
   createCarePulseAuditEvent,
   createCarePulseNotification,
 } from "@/lib/server/operations";
+import { offerWaitlistForCancelledSlot } from "@/lib/server/waitlist";
 import { parseStringify } from "@/lib/utils";
 
 const updateSchema = z.discriminatedUnion("type", [
@@ -125,6 +128,8 @@ export async function updatePatientAppointment(
       throw new Error("APPOINTMENT_ALREADY_STARTED");
     }
 
+    await assertPatientChangePolicy(values.type, new Date(String(existing.schedule)));
+
     let data: Record<string, unknown>;
     let notificationType: "appointment_scheduled" | "appointment_cancelled";
     let notificationTitle: string;
@@ -144,6 +149,10 @@ export async function updatePatientAppointment(
         throw new Error("DOCTOR_PROFILE_NOT_ACTIVE");
       }
 
+      const duration = Number(existing.durationMinutes) >= 5 && Number(existing.durationMinutes) <= 480 ? Number(existing.durationMinutes) : 30;
+      await assertClinicAppointmentPolicy({ doctorId: existing.doctorId, schedule: values.schedule, durationMinutes: duration, excludeAppointmentId: values.appointmentId });
+      await assertDoctorAvailability(existing.doctorId, values.schedule, duration, values.appointmentId);
+
       // A patient change is a request. The existing booking remains untouched until the doctor confirms.
       data = {
         proposedSchedule: values.schedule.toISOString(),
@@ -158,6 +167,7 @@ export async function updatePatientAppointment(
     } else {
       data = {
         status: "cancelled",
+        cancelledFromStatus: String(existing.status),
         cancellationReason: values.cancellationReason,
       };
       notificationType = "appointment_cancelled";
@@ -202,6 +212,7 @@ export async function updatePatientAppointment(
             resourceId: String(updated.$id),
           })]
         : []),
+      ...(values.type === "cancel" ? [offerWaitlistForCancelledSlot(String(updated.$id)).catch(() => false)] : []),
       createCarePulseAuditEvent({
         actorUserId: account.$id,
         actorRole: "patient",
@@ -244,9 +255,28 @@ export async function updatePatientAppointment(
         "INVALID_NEW_SCHEDULE",
         "APPOINTMENT_DOCTOR_NOT_ASSIGNED",
         "RESCHEDULE_DECISION_PENDING",
+        "PATIENT_CANCELLATION_DISABLED",
+        "PATIENT_CANCELLATION_CUTOFF",
+        "PATIENT_RESCHEDULE_DISABLED",
+        "CLINIC_MINIMUM_LEAD_TIME",
+        "CLINIC_MAX_ADVANCE",
+        "CLINIC_SLOT_ALIGNMENT",
+        "CLINIC_DAILY_LIMIT",
+        "CLINIC_BUFFER_CONFLICT",
       ].includes(error.message)
     ) {
-      throw new Error(error instanceof Error && error.message === "RESCHEDULE_DECISION_PENDING" ? "A time-change request is already awaiting a response." : "This appointment can no longer be changed.");
+      const messages: Record<string, string> = {
+        RESCHEDULE_DECISION_PENDING: "A time-change request is already awaiting a response.",
+        PATIENT_CANCELLATION_DISABLED: "The clinic does not allow patient self-cancellation. Contact the clinic for assistance.",
+        PATIENT_CANCELLATION_CUTOFF: "This appointment is inside the clinic cancellation cutoff. Contact the clinic for assistance.",
+        PATIENT_RESCHEDULE_DISABLED: "The clinic does not allow patient self-rescheduling. Contact the clinic for assistance.",
+        CLINIC_MINIMUM_LEAD_TIME: "Choose a new time that meets the clinic minimum notice period.",
+        CLINIC_MAX_ADVANCE: "Choose a date within the clinic booking window.",
+        CLINIC_SLOT_ALIGNMENT: "Choose a time that matches the clinic appointment intervals.",
+        CLINIC_DAILY_LIMIT: "The doctor has reached the clinic daily appointment limit for that date.",
+        CLINIC_BUFFER_CONFLICT: "That time is too close to another appointment. Choose another time.",
+      };
+      throw new Error(messages[error.message] || "This appointment can no longer be changed.");
     }
 
     if (error instanceof Error && error.message === "DOCTOR_AVAILABILITY_NOT_CONFIGURED") {

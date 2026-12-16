@@ -5,12 +5,14 @@ import { ID, Query } from "node-appwrite";
 import { z } from "zod";
 
 import { requireAdmin, requirePatient } from "@/lib/auth";
+import { assertClinicAppointmentPolicy, getClinicSchedulingRules } from "@/lib/clinic-scheduling-rules";
 import { assertDoctorAvailability } from "@/lib/doctor-availability";
 import { findActiveDoctor } from "@/lib/doctor-directory";
 import {
   createCarePulseAuditEvent,
   createCarePulseNotification,
 } from "@/lib/server/operations";
+import { offerWaitlistForCancelledSlot } from "@/lib/server/waitlist";
 
 import {
   APPOINTMENT_COLLECTION_ID,
@@ -174,13 +176,18 @@ export const createAppointment = async (input: CreateAppointmentParams) => {
       throw new Error("DOCTOR_PROFILE_NOT_FOUND");
     }
 
+    const clinicRules = await getClinicSchedulingRules();
     const service = await resolveAppointmentService(values.serviceId);
+    const durationMinutes = service.serviceId ? service.durationMinutes : clinicRules.defaultDurationMinutes;
+    if (values.schedule.getTime() <= Date.now() + clinicRules.minLeadMinutes * 60_000) throw new Error("CLINIC_MINIMUM_LEAD_TIME");
+    if (values.schedule.getTime() > Date.now() + clinicRules.maxAdvanceDays * 24 * 60 * 60_000) throw new Error("CLINIC_MAX_ADVANCE");
 
     if (doctorAssignment.doctorId) {
+      await assertClinicAppointmentPolicy({ doctorId: doctorAssignment.doctorId, schedule: values.schedule, durationMinutes });
       await assertDoctorAvailability(
         doctorAssignment.doctorId,
         values.schedule,
-        service.durationMinutes
+        durationMinutes
       );
     }
 
@@ -191,7 +198,7 @@ export const createAppointment = async (input: CreateAppointmentParams) => {
       schedule: values.schedule.toISOString(),
       reason: values.reason,
       status: "pending",
-      durationMinutes: service.durationMinutes,
+      durationMinutes,
       ...(service.serviceId ? { serviceId: service.serviceId } : {}),
       ...(doctorAssignment.doctorId
         ? { doctorId: doctorAssignment.doctorId }
@@ -254,6 +261,10 @@ export const createAppointment = async (input: CreateAppointmentParams) => {
 
     if (error instanceof Error && error.message === "DOCTOR_TIME_CONFLICT") {
       throw new Error("That time conflicts with another appointment. Choose another time.");
+    }
+
+    if (error instanceof Error && ["CLINIC_MINIMUM_LEAD_TIME", "CLINIC_MAX_ADVANCE", "CLINIC_SLOT_ALIGNMENT", "CLINIC_DAILY_LIMIT", "CLINIC_BUFFER_CONFLICT"].includes(error.message)) {
+      throw new Error("The requested time does not meet the clinic booking rules. Choose a later slot within the published booking window.");
     }
 
     if (error instanceof Error && error.message === "INVALID_SERVICE") {
@@ -455,6 +466,7 @@ export const updateAppointment = async (input: UpdateAppointmentParams) => {
       notificationType = "appointment_cancelled";
       data = {
         status: "cancelled",
+        cancelledFromStatus: String(existing.status),
         cancellationReason: values.cancellationReason,
       };
 
@@ -470,6 +482,10 @@ export const updateAppointment = async (input: UpdateAppointmentParams) => {
       rowId: input.appointmentId,
       data,
     });
+
+    if (notificationType === "appointment_cancelled") {
+      await offerWaitlistForCancelledSlot(String(updated.$id)).catch(() => false);
+    }
 
     const recipient =
       typeof existing.userId === "string" ? existing.userId : "";
